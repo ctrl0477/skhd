@@ -1,3 +1,5 @@
+This is a fork of [asmvik/skhd](https://github.com/asmvik/skhd) (v0.3.9) for Apple Silicon Macs running macOS 15 or later. It adds support for the macOS 27.3 permission model; see [Permissions](#permissions).
+
 **skhd** is a simple hotkey daemon for macOS that focuses on responsiveness and performance.
 Hotkeys are defined in a text file through a simple DSL. **skhd** is able to hotload its config file, meaning that hotkeys can be edited and updated live while **skhd** is running.
 
@@ -22,6 +24,11 @@ list of features
 
 *Secure Keyboard Entry* must be disabled for **skhd** to receive key-events.
 
+**Homebrew**:
+
+      brew install ctrl0477/tap/skhd
+      skhd --start-service
+
 **Source** (Apple Silicon, macOS 15.0 or later; building needs the macOS 27.3 SDK or later):
 
       git clone https://github.com/ctrl0477/skhd
@@ -30,8 +37,6 @@ list of features
       make              # debug version
 
 The binary is written to `./bin/skhd`. Copy it to a fixed location (for example `~/.local/bin/skhd`) before granting it access: macOS ties the permission to that exact file.
-
-There is no Homebrew formula for this fork yet.
 
 ### Permissions
 
@@ -118,9 +123,9 @@ The default configuration file is located at one of the following places (in ord
 
 A different location can be specified with the *--config | -c* argument.
 
-A sample config is available [here](https://github.com/koekeishiya/skhd/blob/master/examples/skhdrc)
+A sample config is available [here](https://github.com/ctrl0477/skhd/blob/main/examples/skhdrc)
 
-A list of all built-in modifier and literal keywords can be found [here](https://github.com/koekeishiya/skhd/issues/1)
+A list of all built-in modifier and literal keywords can be found [here](https://github.com/asmvik/skhd/issues/1)
 
 A hotkey is written according to the following rules:
 ```

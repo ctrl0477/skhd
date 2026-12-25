@@ -20,34 +20,55 @@ list of features
 
 ### Install
 
-The first time **skhd** is ran, it will request access to the accessibility API.
-
-After access has been granted, the application must be restarted.
-
 *Secure Keyboard Entry* must be disabled for **skhd** to receive key-events.
 
-**Homebrew**:
+**Source** (Apple Silicon, macOS 15.0 or later; building needs the macOS 27.3 SDK or later):
 
-Requires xcode-8 command-line tools.
-
-      brew install koekeishiya/formulae/skhd
-      skhd --start-service
-
-**Source**:
-
-Requires xcode-8 command-line tools.
-
-      git clone https://github.com/koekeishiya/skhd
+      git clone https://github.com/ctrl0477/skhd
+      cd skhd
       make install      # release version
       make              # debug version
+
+The binary is written to `./bin/skhd`. Copy it to a fixed location (for example `~/.local/bin/skhd`) before granting it access: macOS ties the permission to that exact file.
+
+There is no Homebrew formula for this fork yet.
+
+### Permissions
+
+**skhd** needs permission to control other apps. Start it as a service first, so that macOS checks **skhd** itself rather than your terminal:
+
+      skhd --start-service
+
+**macOS 27.3 and later**
+
+1. Print the real path of the binary. The permission is tied to this file:
+
+       realpath "$(which skhd)"
+
+2. Open **System Settings > Privacy & Security > System & App Protection Override**. The separate **Accessibility** list is for assistive technologies; **skhd** does not belong there.
+3. macOS no longer shows a permission dialog. If **skhd** is listed under "Recently Requested", use that entry. Otherwise click **+**, press <kbd>⌘</kbd><kbd>⇧</kbd><kbd>G</kbd>, paste the path from step 1 and click **Open**.
+4. Turn **skhd** on and allow it to control **all apps**, not only chosen apps.
+5. **skhd** starts by itself within a few seconds. To check, run `tail /tmp/skhd_$USER.err.log`. It should end with `full access granted. restarting skhd..`.
+
+**macOS 15.0 to 27.2**
+
+Open **System Settings > Privacy & Security > Accessibility** and turn on **skhd** (click **+** to add it if it is not listed). **skhd** starts by itself once access is granted.
+
+**What skhd does without access**
+
+If access is missing, or limited to some apps, **skhd** writes which setting to change to `/tmp/skhd_$USER.err.log` and waits instead of exiting. If the event tap that receives key presses cannot be created, **skhd** logs the cause once and retries every 5 seconds.
+
+**After rebuilding or upgrading**
+
+The binary is ad-hoc signed, so macOS treats every new build as a new app. After replacing the binary, remove the old **skhd** entry from the permission list with **–**, add the new one as above, and run `skhd --restart-service`.
 
 ### Usage
 
 ```
---install-service: Install launchd service file into ~/Library/LaunchAgents/com.koekeishiya.skhd.plist
+--install-service: Install launchd service file into ~/Library/LaunchAgents/com.ctrl0477.skhd.plist
     skhd --install-service
 
---uninstall-service: Remove launchd service file ~/Library/LaunchAgents/com.koekeishiya.skhd.plist
+--uninstall-service: Remove launchd service file ~/Library/LaunchAgents/com.ctrl0477.skhd.plist
     skhd --uninstall-service
 
 --start-service: Run skhd as a service through launchd

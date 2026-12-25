@@ -16,6 +16,16 @@ bool event_tap_begin(struct event_tap *event_tap, event_tap_callback *callback)
                                          event_tap);
 
     bool result = event_tap_enabled(event_tap);
+    if (!result && event_tap->handle) {
+        //
+        // NOTE: A tap that was created but is not enabled is useless. Release
+        // it so that a later call to event_tap_begin can try again.
+        //
+        CFMachPortInvalidate(event_tap->handle);
+        CFRelease(event_tap->handle);
+        event_tap->handle = NULL;
+    }
+
     if (result) {
         event_tap->runloop_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault,
                                                                   event_tap->handle,

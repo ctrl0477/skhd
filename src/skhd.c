@@ -10,6 +10,9 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/objc-runtime.h>
@@ -74,6 +77,7 @@ static bool thwart_hotloader;
 static char config_file[4096];
 
 static HOTLOADER_CALLBACK(config_handler);
+static inline char *ax_access_settings_path(void);
 
 static void
 parse_config_helper(char *absolutepath)
@@ -344,7 +348,10 @@ static bool parse_arguments(int argc, char **argv)
         case 'o': {
             event_tap.mask = (1 << kCGEventKeyDown) |
                              (1 << kCGEventFlagsChanged);
-            event_tap_begin(&event_tap, key_observer_handler);
+            if (!event_tap_begin(&event_tap, key_observer_handler)) {
+                error("skhd: could not create the event tap! grant access to the app that runs skhd (such as your terminal) in %s. abort..\n",
+                      ax_access_settings_path());
+            }
             CFRunLoopRun();
         } break;
         }
@@ -353,22 +360,179 @@ static bool parse_arguments(int argc, char **argv)
     return false;
 }
 
-static bool check_privileges(void)
+enum ax_access
 {
-    bool result;
+    AX_ACCESS_NONE,
+    AX_ACCESS_PARTIAL,
+    AX_ACCESS_FULL
+};
+
+//
+// NOTE: macOS 27.3 split the old Accessibility permission. skhd now belongs
+// under "System & App Protection Override", where the user can allow it to
+// control all apps or only chosen ones. AXIsProcessTrusted() returns true in
+// both cases, so full access has to be checked against
+// kAXTrustedCheckTargetAllApplications. The new symbols are weak-linked
+// (deployment target 15.0), so macOS 15.0 to 27.2 keep the old check.
+//
+static inline bool ax_access_is_per_app(void)
+{
+    if (__builtin_available(macOS 27.3, *)) return true;
+    return false;
+}
+
+static enum ax_access ax_access_check(bool prompt)
+{
+    CFBooleanRef prompt_value = prompt ? kCFBooleanTrue : kCFBooleanFalse;
+
+    if (__builtin_available(macOS 27.3, *)) {
+        const void *keys[] = { kAXTrustedCheckOptionPrompt, kAXTrustedCheckOptionTargetBundleIdentifier };
+        const void *values[] = { prompt_value, kAXTrustedCheckTargetAllApplications };
+        CFDictionaryRef options = CFDictionaryCreate(kCFAllocatorDefault,
+                                                     keys, values, sizeof(keys) / sizeof(*keys),
+                                                     &kCFCopyStringDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+        bool full = AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
+
+        if (full) return AX_ACCESS_FULL;
+        return AXIsProcessTrusted() ? AX_ACCESS_PARTIAL : AX_ACCESS_NONE;
+    }
+
     const void *keys[] = { kAXTrustedCheckOptionPrompt };
-    const void *values[] = { kCFBooleanTrue };
-
-    CFDictionaryRef options;
-    options = CFDictionaryCreate(kCFAllocatorDefault,
-                                 keys, values, sizeof(keys) / sizeof(*keys),
-                                 &kCFCopyStringDictionaryKeyCallBacks,
-                                 &kCFTypeDictionaryValueCallBacks);
-
-    result = AXIsProcessTrustedWithOptions(options);
+    const void *values[] = { prompt_value };
+    CFDictionaryRef options = CFDictionaryCreate(kCFAllocatorDefault,
+                                                 keys, values, sizeof(keys) / sizeof(*keys),
+                                                 &kCFCopyStringDictionaryKeyCallBacks,
+                                                 &kCFTypeDictionaryValueCallBacks);
+    bool result = AXIsProcessTrustedWithOptions(options);
     CFRelease(options);
 
-    return result;
+    return result ? AX_ACCESS_FULL : AX_ACCESS_NONE;
+}
+
+static inline char *ax_access_settings_path(void)
+{
+    return ax_access_is_per_app()
+         ? "System Settings > Privacy & Security > System & App Protection Override"
+         : "System Settings > Privacy & Security > Accessibility";
+}
+
+static void executable_path(char *buffer, size_t size)
+{
+    char raw[PATH_MAX];
+    uint32_t raw_size = sizeof(raw);
+
+    if (_NSGetExecutablePath(raw, &raw_size) != 0) {
+        snprintf(buffer, size, "skhd");
+        return;
+    }
+
+    char resolved[PATH_MAX];
+    snprintf(buffer, size, "%s", realpath(raw, resolved) ? resolved : raw);
+}
+
+static void ax_access_report(enum ax_access access, char *path)
+{
+    char *settings = ax_access_settings_path();
+
+    if (access == AX_ACCESS_PARTIAL) {
+        warn("skhd: access is limited to some apps. skhd needs to control all apps.\n"
+             "skhd: open %s, select skhd and allow it to control all apps instead of only chosen apps.\n",
+             settings);
+    } else if (ax_access_is_per_app()) {
+        warn("skhd: no access to control other apps.\n"
+             "skhd: open %s, turn on skhd and allow it to control all apps.\n"
+             "skhd: if skhd is not listed, look under \"Recently Requested\", or click + and add: %s\n"
+             "skhd: the \"Accessibility\" list is for assistive technologies; skhd does not belong there.\n",
+             settings, path);
+    } else {
+        warn("skhd: no accessibility access.\n"
+             "skhd: open %s and turn on skhd. If it is not listed, click + and add: %s\n",
+             settings, path);
+    }
+
+    if (getppid() != 1) {
+        warn("skhd: skhd was not started by launchd, so macOS checks the access of the app that started it (such as your terminal).\n"
+             "skhd: run skhd as a service with 'skhd --start-service' so the permission belongs to skhd itself.\n");
+    }
+
+    warn("skhd: waiting for access. skhd starts by itself once full access is granted.\n");
+}
+
+//
+// NOTE: skhd used to exit with status 0 when access was missing, so launchd
+// (KeepAlive: SuccessfulExit = false) never started it again. Now it waits,
+// and once full access is granted it replaces itself with a fresh copy (same
+// pid, so launchd keeps tracking it, and the pid-file lock is kept across
+// execv because the descriptor is not close-on-exec).
+//
+static void wait_for_accessibility_access(char **argv)
+{
+    enum ax_access access = ax_access_check(true);
+    if (access == AX_ACCESS_FULL) return;
+
+    char path[PATH_MAX];
+    executable_path(path, sizeof(path));
+
+    enum ax_access reported = access;
+    ax_access_report(access, path);
+
+    while ((access = ax_access_check(false)) != AX_ACCESS_FULL) {
+        if (access != reported) {
+            reported = access;
+            ax_access_report(access, path);
+        }
+        sleep(2);
+    }
+
+    warn("skhd: full access granted. restarting skhd..\n");
+    execv(path, argv);
+    error("skhd: could not restart after access was granted (%s). abort..\n", strerror(errno));
+}
+
+#define EVENT_TAP_RETRY_INTERVAL 5.0
+
+static CFRunLoopTimerRef event_tap_retry_timer;
+
+static void event_tap_report_failure(void)
+{
+    warn("skhd: could not create the event tap. hotkeys do not work.\n"
+         "skhd: (full access: %s, post-event access: %s, listen-event access: %s)\n"
+         "skhd: check that skhd is turned on and allowed to control all apps in %s.\n"
+         "skhd: retrying every %.0f seconds.\n",
+         ax_access_check(false) == AX_ACCESS_FULL ? "yes" : "no",
+         CGPreflightPostEventAccess() ? "yes" : "no",
+         CGPreflightListenEventAccess() ? "yes" : "no",
+         ax_access_settings_path(),
+         EVENT_TAP_RETRY_INTERVAL);
+}
+
+static void event_tap_retry_handler(CFRunLoopTimerRef timer, void *context)
+{
+    if (!event_tap_begin(&event_tap, key_handler)) return;
+
+    CFRunLoopTimerInvalidate(event_tap_retry_timer);
+    CFRelease(event_tap_retry_timer);
+    event_tap_retry_timer = NULL;
+    warn("skhd: event tap started. hotkeys now work.\n");
+}
+
+//
+// NOTE: On macOS 27.3, CGEventTapCreate is reported to sometimes return NULL
+// even though the trust check passed. Exiting here would make launchd restart
+// skhd in a loop, so report the cause once and keep retrying instead.
+//
+static void event_tap_begin_or_retry(void)
+{
+    if (event_tap_begin(&event_tap, key_handler)) return;
+
+    event_tap_report_failure();
+    event_tap_retry_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+                                                 CFAbsoluteTimeGetCurrent() + EVENT_TAP_RETRY_INTERVAL,
+                                                 EVENT_TAP_RETRY_INTERVAL, 0, 0,
+                                                 event_tap_retry_handler, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), event_tap_retry_timer, kCFRunLoopCommonModes);
 }
 
 static inline bool file_exists(char *filename)
@@ -468,15 +632,20 @@ int main(int argc, char **argv)
 
     BEGIN_SCOPED_TIMED_BLOCK("total_time");
     BEGIN_SCOPED_TIMED_BLOCK("init");
+
+    //
+    // NOTE: 'skhd --reload' sends SIGUSR1 as soon as the pid-file exists. Ignore
+    // it until the config tables are ready, so that a reload while skhd waits
+    // for access does not kill it (the default action of SIGUSR1 is to exit).
+    //
+    signal(SIGUSR1, SIG_IGN);
     create_pid_file();
 
     if (secure_keyboard_entry_enabled()) {
         dump_secure_keyboard_entry_process_info();
     }
 
-    if (!check_privileges()) {
-        require("skhd: must be run with accessibility access! abort..\n");
-    }
+    wait_for_accessibility_access(argv);
 
     if (!initialize_keycode_map()) {
         error("skhd: could not initialize keycode map! abort..\n");
@@ -498,11 +667,11 @@ int main(int argc, char **argv)
                                     CFNotificationSuspensionBehaviorCoalesce);
 
     signal(SIGCHLD, SIG_IGN);
-    signal(SIGUSR1, sigusr1_handler);
 
     init_shell();
     table_init(&mode_map, 13, (table_hash_func) hash_string, (table_compare_func) compare_string);
     table_init(&blacklst, 13, (table_hash_func) hash_string, (table_compare_func) compare_string);
+    signal(SIGUSR1, sigusr1_handler);
     END_SCOPED_TIMED_BLOCK();
 
     BEGIN_SCOPED_TIMED_BLOCK("parse_config");
@@ -512,7 +681,7 @@ int main(int argc, char **argv)
 
     BEGIN_SCOPED_TIMED_BLOCK("begin_eventtap");
     event_tap.mask = (1 << kCGEventKeyDown) | (1 << NX_SYSDEFINED);
-    event_tap_begin(&event_tap, key_handler);
+    event_tap_begin_or_retry();
     END_SCOPED_TIMED_BLOCK();
     END_SCOPED_TIMED_BLOCK();
 

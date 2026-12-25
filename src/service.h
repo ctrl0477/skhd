@@ -7,7 +7,7 @@
 #define MAXLEN 512
 
 #define _PATH_LAUNCHCTL   "/bin/launchctl"
-#define _NAME_SKHD_PLIST "com.koekeishiya.skhd"
+#define _NAME_SKHD_PLIST "com.ctrl0477.skhd"
 #define _PATH_SKHD_PLIST "%s/Library/LaunchAgents/"_NAME_SKHD_PLIST".plist"
 
 #define _SKHD_PLIST \
